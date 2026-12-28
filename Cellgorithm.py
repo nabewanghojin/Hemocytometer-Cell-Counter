@@ -10680,15 +10680,15 @@ def _square_quality_warnings(work_bgr, rect, detections):
 # Non-cell objects in dark-background Trypan-blue captures.  Tuned on
 # hand-counted squares of the tuning set (A2, H30, m2) while keeping the
 # earlier tuning images unchanged within 3 %.
-EXPOSURE_RANGE = (24.0, 49.0)    # range of the median grey of the tuning images (dark-background captures)
+EXPOSURE_RANGE = (24.0, 49.0)    # range of the median grey of the development images (dark-background captures)
 EXPOSURE_GAIN_LIMITS = (0.4, 3.0)
 
 
 def _normalize_exposure_cells(bgr):
-    """Bring the median grey of a dark-background capture into the range of the tuning images.
+    """Bring the median grey of a dark-background capture into the range of the development images.
 
     The grey-level criteria of the non-cell removal and of the detector margins were set on the
-    tuning images; rescaling the image first makes them independent of the exposure of the capture.
+    development images; rescaling the image first makes them independent of the exposure of the capture.
     Bright-background (bright-field) captures are returned unchanged.
     """
     try:
