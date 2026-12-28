@@ -10680,7 +10680,37 @@ def _square_quality_warnings(work_bgr, rect, detections):
 # Non-cell objects in dark-background Trypan-blue captures.  Tuned on
 # hand-counted squares of the tuning set (A2, H30, m2) while keeping the
 # earlier tuning images unchanged within 3 %.
+EXPOSURE_RANGE = (24.0, 49.0)    # range of the median grey of the tuning images (dark-background captures)
+EXPOSURE_GAIN_LIMITS = (0.4, 3.0)
+
+
+def _normalize_exposure_cells(bgr):
+    """Bring the median grey of a dark-background capture into the range of the tuning images.
+
+    The grey-level criteria of the non-cell removal and of the detector margins were set on the
+    tuning images; rescaling the image first makes them independent of the exposure of the capture.
+    Bright-background (bright-field) captures are returned unchanged.
+    """
+    try:
+        g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+        med = float(np.median(g))
+        if med <= 0 or med > QUALITY_DARK_FIELD_MAX_MEDIAN:
+            return bgr, 1.0
+        lo, hi = EXPOSURE_RANGE
+        target = lo if med < lo else (hi if med > hi else med)
+        gain = float(np.clip(target / med, *EXPOSURE_GAIN_LIMITS))
+        if gain == 1.0:
+            return bgr, 1.0
+        out = np.clip(bgr.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+        return out, gain
+    except Exception:
+        return bgr, 1.0
+
+
 DEBRIS_MIN_PEAK = 100.0          # objects never brighter than this are not cells
+DEBRIS_MIN_CONTRAST = 35.0
+DEBRIS_RESCUE_MAX_ELONG = 2.0     # rescued dim objects must be disc-like (not grid lines / fibres)       # ... unless they still stand clearly above the local medium:
+                                 # Trypan-blue-filled dead cells are dim but compact discs
 DEBRIS_ORANGE_PEAK = 160.0       # dim objects ...
 DEBRIS_ORANGE_MIN = 0.10         # ... with an orange-brown tint are medium fibres
 GLINT_CORE_FRAC = 0.25           # bright point smaller than 1/4 of a typical cell core
@@ -10704,6 +10734,8 @@ def _drop_non_cell_objects(source_bgr, items):
         bgr = source_bgr.astype(np.float32) if source_bgr.ndim == 3 else np.dstack([g, g, g])
         H, W = g.shape[:2]
         feats = []
+        bg_of = {}
+        elong_of = {}
         for it in items:
             x, y, r = float(it[0]), float(it[1]), max(2.0, float(it[2]))
             R = int(np.ceil(r)) + 6
@@ -10722,6 +10754,30 @@ def _drop_non_cell_objects(source_bgr, items):
             pb = bgr[y0:y1, x0:x1]
             bm, rm = float(pb[..., 0][disk].mean()), float(pb[..., 2][disk].mean())
             feats.append((pk, core, (rm - bm) / (rm + bm + 1.0)))
+            bg_of[len(feats) - 1] = bg
+            if pk < DEBRIS_MIN_PEAK:
+                # shape of the bright part around the centre: grid-line crossings,
+                # fibres and streaks are elongated or run out of the window
+                try:
+                    m = ((gp >= bg + 0.5 * (pk - bg)).astype(np.uint8))
+                    n_, lab_ = cv2.connectedComponents(m, connectivity=8)
+                    cy_, cx_ = int(round(y - y0)), int(round(x - x0))
+                    l0 = lab_[min(max(cy_, 0), lab_.shape[0] - 1), min(max(cx_, 0), lab_.shape[1] - 1)]
+                    if l0 == 0:
+                        near = lab_[max(0, cy_ - 2):cy_ + 3, max(0, cx_ - 2):cx_ + 3]
+                        l0 = int(near.max()) if near.size else 0
+                    comp = lab_ == l0 if l0 > 0 else None
+                    if comp is None or comp.sum() < 3:
+                        elong_of[len(feats) - 1] = 99.0
+                    else:
+                        ys_, xs_ = np.nonzero(comp)
+                        touches = ys_.min() == 0 or xs_.min() == 0 or ys_.max() == comp.shape[0] - 1 or xs_.max() == comp.shape[1] - 1
+                        cov = np.cov(np.vstack([xs_, ys_]).astype(np.float64)) if xs_.size > 2 else np.eye(2)
+                        ev_ = np.sort(np.linalg.eigvalsh(cov))
+                        el = float(np.sqrt(max(ev_[1], 1e-6) / max(ev_[0], 1e-6)))
+                        elong_of[len(feats) - 1] = 99.0 if touches else el
+                except Exception:
+                    elong_of[len(feats) - 1] = 99.0
         cores = [f[1] for f in feats if f is not None and f[0] >= 200.0]
         med_core = float(np.median(cores)) if cores else 0.0
         keep = []
@@ -10729,7 +10785,8 @@ def _drop_non_cell_objects(source_bgr, items):
             if f is None:
                 keep.append(i); continue
             pk, core, orange = f
-            if pk < DEBRIS_MIN_PEAK:
+            if pk < DEBRIS_MIN_PEAK and ((pk - bg_of[i]) < DEBRIS_MIN_CONTRAST
+                                         or elong_of.get(i, 99.0) > DEBRIS_RESCUE_MAX_ELONG):
                 continue
             if pk < DEBRIS_ORANGE_PEAK and orange > DEBRIS_ORANGE_MIN:
                 continue
@@ -12650,11 +12707,51 @@ def _classify_viability_v9(bgr_img, selected, grid_mask=None, profile=None):
 # to the local medium, so exposure, white balance and vignetting cancel.
 # Threshold: re-validation set 2026-12 (2,155 matched cells, 427 dead);
 # leave-one-image-out thresholds 2.07-2.27.
-V10_DEAD_THRESHOLD = 2.21
+V10_DEAD_THRESHOLD = 1.45
+V12_CELL_RADIUS = 1.0
+V12_REF_MEDIUM = 116.8
+# When the red channel of the medium is clipped at zero (over-exposed blue
+# background) red carries no information; warmth is then taken from green, with
+# its own threshold (1.29, re-validation set) expressed as an offset to the
+# common threshold so that one decision rule applies.
+V12_RED_CLIPPED_MAX = 3.0
+V12_GREEN_OFFSET = 1.45 - 1.29
+V12_EXPOSURE_WARNING = {}
 V10_SCORE_SCALE = 0.15
+# Dying (borderline) cells: a live cell whose dead probability p is at least
+# DYING_P_MIN lies in the low-confidence band next to the live/dead boundary
+# (|p - 0.5| * 2 < VIABILITY_LOW_CONFIDENCE).  It is still counted as LIVE;
+# it is only shown in blue (and counted separately) so the user can see the
+# cells whose live/dead call is uncertain.
+DYING_P_MIN = 0.25
+
+
+def _display_label(lab, p):
+    """'dying' for a live cell in the borderline band; otherwise the label itself."""
+    try:
+        if lab == "live" and float(p) >= DYING_P_MIN:
+            return "dying"
+    except Exception:
+        pass
+    return lab
 
 
 def _v10_cell_scores(bgr_img, selected, grid_mask=None):
+    """v12: whole-cell colour versus the surrounding medium, with per-image
+    exposure normalisation.
+
+    For every cell the mean colour inside the cell (0-1.0 r) is compared with the
+    median colour of the medium in a ring 1.6-4 r around it (other cells and grid
+    lines excluded):
+        warmth     W = log((R_cell+c)/(R_bg+c)) - log((B_cell+c)/(B_bg+c))
+        brightness L = log((sum_cell+c)/(sum_bg+c))
+    The constant c (4 grey levels at the reference exposure) is scaled with the
+    brightness of the medium in this image, c = 4 * M / V12_REF_MEDIUM, where M is
+    the median medium brightness (R+G+B) over the cells of this square.  This is
+    the same as rescaling every photo to the reference medium brightness before
+    W and L are computed, so over- or under-exposed photos are judged on the same
+    scale.  The cell is dead when W + L < V10_DEAD_THRESHOLD.
+    """
     B = bgr_img.astype(np.float32)
     H, W = B.shape[:2]
     occ = np.zeros((H, W), np.uint8)
@@ -12662,7 +12759,7 @@ def _v10_cell_scores(bgr_img, selected, grid_mask=None):
         cv2.circle(occ, (int(round(float(it[0]))), int(round(float(it[1])))), int(round(1.3 * float(it[2]))) + 2, 1, -1)
     if grid_mask is not None and grid_mask.shape[:2] == (H, W):
         occ |= cv2.dilate((grid_mask > 0).astype(np.uint8), np.ones((3, 3), np.uint8))
-    out = []
+    raw = []
     for it in selected:
         x, y, r = float(it[0]), float(it[1]), max(2.5, float(it[2]))
         R = int(4 * r) + 3
@@ -12671,17 +12768,34 @@ def _v10_cell_scores(bgr_img, selected, grid_mask=None):
         yy, xx = np.mgrid[y0:y1, x0:x1]
         d = np.hypot(xx - x, yy - y) / r
         p = B[y0:y1, x0:x1]
-        core = d < 0.55
+        cell = d < V12_CELL_RADIUS
         bg = (d > 1.6) & (d < 4.0) & (occ[y0:y1, x0:x1] == 0)
-        if np.count_nonzero(core) < 3 or np.count_nonzero(bg) < 15:
+        if np.count_nonzero(cell) < 3 or np.count_nonzero(bg) < 15:
+            raw.append(None)
+            continue
+        raw.append((p[cell].mean(axis=0), np.median(p[bg], axis=0)))
+    sums = [float(bb.sum()) for v in raw if v is not None for bb in (v[1],)]
+    med = float(np.median(sums)) if sums else V12_REF_MEDIUM
+    c = 4.0 * max(med, 1.0) / V12_REF_MEDIUM
+    reds = [float(v[1][2]) for v in raw if v is not None]
+    blues = [float(v[1][0]) for v in raw if v is not None]
+    red_clipped = bool(reds) and float(np.median(reds)) < V12_RED_CLIPPED_MAX
+    V12_EXPOSURE_WARNING["last"] = bool(red_clipped or (blues and float(np.median(blues)) >= 235.0))
+    out = []
+    for v in raw:
+        if v is None:
             out.append(None)
             continue
-        cb = p[core].mean(axis=0)
-        bb = np.median(p[bg], axis=0)
-        lb, lg, lr = np.log((cb + 4.0) / (bb + 4.0))
-        warmth = float(lr - lb)
-        bright = float(np.log((cb.sum() + 4.0) / (bb.sum() + 4.0)))
-        out.append({"warmth": warmth, "brightness": bright, "score": warmth + bright})
+        cb, bb = v
+        lb, lg, lr = np.log((cb + c) / (bb + c))
+        if red_clipped:
+            warmth = float(lg - lb) + V12_GREEN_OFFSET
+        else:
+            warmth = float(lr - lb)
+        bright = float(np.log((cb.sum() + c) / (bb.sum() + c)))
+        out.append({"warmth": warmth, "brightness": bright, "score": warmth + bright,
+                    "cell_bgr": [float(t) for t in cb], "bg_bgr": [float(t) for t in bb], "norm_c": c,
+                    "red_clipped": red_clipped})
     return out
 
 
@@ -15181,6 +15295,8 @@ class App(tk.Tk):
             )
         else:
             work_bgr = _resize_keep_aspect(bgr_img, ANALYSIS_WIDTH)
+        if target_type == "Cells":
+            work_bgr, self._exposure_gain = _normalize_exposure_cells(work_bgr)
 
         # Keep an untouched color image for the Trypan-blue LIVE/DEAD classifier.
         # Density-adaptive counting and viability classification are intentionally
@@ -15578,6 +15694,9 @@ class App(tk.Tk):
 
                     local_quad_data[q_idx]["live"] = live_n
                     local_quad_data[q_idx]["dead"] = dead_n
+                    local_quad_data[q_idx]["exposure_warning"] = bool(V12_EXPOSURE_WARNING.get("last", False)) if _viab_fn is _classify_viability_v10 else False
+                    local_quad_data[q_idx]["dying"] = sum(1 for item in classified_selected
+                                                          if _display_label(item[3], item[4]) == "dying")
                     local_quad_data[q_idx]["viability"] = (100.0 * live_n / len(selected)) if selected else None
                     local_quad_data[q_idx]["viability_threshold"] = float(viability_threshold)
                     local_quad_data[q_idx]["viability_available"] = True
@@ -15632,6 +15751,12 @@ class App(tk.Tk):
                 local_quad_data[q_idx]["quality_warnings"] = _square_quality_warnings(
                     work_bgr, (core_start_x, core_start_y, core_end_x, core_end_y), _qdets
                 )
+                if local_quad_data[q_idx].get("exposure_warning"):
+                    try:
+                        local_quad_data[q_idx]["quality_warnings"] = list(local_quad_data[q_idx]["quality_warnings"] or []) + [
+                            "노출 과다: 배지 색이 포화되어 생/사 판정을 신뢰하기 어렵습니다. 노출을 낮춰 다시 촬영하세요."]
+                    except Exception:
+                        pass
             local_quad_data[q_idx]["counted"] = True
             local_quad_data[q_idx]["area_mm2"] = float(region_area_mm2.get(q_idx, clipped_area_mm2.get(q_idx, 1.0)))
             local_quad_data[q_idx]["region_kind"] = "field" if q_idx in region_area_mm2 else (
@@ -15646,8 +15771,8 @@ class App(tk.Tk):
                 # GUI: send the markers to the canvas (drawn at screen resolution
                 # and animated); the analysis image itself stays clean.
                 if target_type == "Cells" and classified_selected is not None:
-                    markers = [(float(cx), float(cy), float(r), str(lab))
-                               for cx, cy, r, lab, _ in classified_selected]
+                    markers = [(float(cx), float(cy), float(r), _display_label(str(lab), p))
+                               for cx, cy, r, lab, p in classified_selected]
                 else:
                     markers = [(float(cx), float(cy), float(r), "count") for cx, cy, r in selected]
                 # The frame shown is the true counting square (core), not the
@@ -15656,11 +15781,11 @@ class App(tk.Tk):
                              markers, tuple(work_bgr.shape[:2]), dict(local_quad_data[q_idx]))
             elif not export_fig_c:
                 if target_type == "Cells" and classified_selected is not None:
-                    viability_colors = {"live": (0, 210, 0), "dead": (0, 0, 235)}
-                    for cx, cy, _, viability_label, _ in classified_selected:
+                    viability_colors = {"live": (0, 210, 0), "dead": (0, 0, 235), "dying": (248, 189, 56)}
+                    for cx, cy, _, viability_label, _p in classified_selected:
                         cv2.circle(
                             work_bgr, (int(cx), int(cy)), dyn_draw_r,
-                            viability_colors[viability_label], 2, lineType=cv2.LINE_AA
+                            viability_colors[_display_label(viability_label, _p)], 2, lineType=cv2.LINE_AA
                         )
                 else:
                     for cx, cy, _ in selected:
@@ -15842,7 +15967,7 @@ class App(tk.Tk):
                     canvas_img = img.copy()
                     for rect, markers in self._ov_worker_markers.get(mode_key, []):
                         for cx, cy, r, lab in markers:
-                            color = {"live": (0, 210, 0), "dead": (60, 60, 255)}.get(lab, (0, 200, 255))
+                            color = {"live": (0, 210, 0), "dead": (60, 60, 255), "dying": (248, 189, 56)}.get(lab, (0, 200, 255))
                             cv2.circle(canvas_img, (int(cx), int(cy)), max(3, int(round(r + 1))), color, 1, cv2.LINE_AA)
                         cv2.rectangle(canvas_img, rect[:2], rect[2:], (0, 0, 255), 3)
                     burned[mode_key] = canvas_img
@@ -16201,7 +16326,7 @@ class App(tk.Tk):
         mapper = self._ov_mapper
         if mapper is None:
             return out
-        colors = {"live": (85, 197, 34), "dead": (92, 59, 255), "count": (36, 191, 251)}
+        colors = {"live": (85, 197, 34), "dead": (92, 59, 255), "dying": (248, 189, 56), "count": (36, 191, 251)}
         for q_idx, q in sorted(self._ov_quads.items()):
             if not mapper.has(q["mode"]):
                 continue
@@ -16246,7 +16371,7 @@ class App(tk.Tk):
         _, conc_tot, _ = calculate_hemocytometer_results(tot, area, dilution, 0.0)
         types = sorted({str(self.quad_data[i].get("cell_polarity", "")) for i in counted})
         row = {
-            "timestamp": stamp, "program_build": "41",
+            "timestamp": stamp, "program_build": "44",
             "images": " | ".join(os.path.basename(p) for p in self.image_paths),
             "target": self.target_type.get(), "image_type": ",".join(types),
             "um_per_px": ";".join(f"{1000.0 / self.quad_data[i]['px_per_mm']:.3f}" for i in counted
@@ -16260,9 +16385,11 @@ class App(tk.Tk):
             row[f"Q{i}_total"] = q.get("total") if q.get("counted") else ""
             row[f"Q{i}_live"] = q.get("live") if q.get("counted") else ""
             row[f"Q{i}_dead"] = q.get("dead") if q.get("counted") else ""
+            row[f"Q{i}_dying"] = q.get("dying", "") if q.get("counted") else ""
             row[f"Q{i}_area_mm2"] = round(float(q.get("area_mm2", 1.0)), 4) if q.get("counted") else ""
         row.update({
             "total": tot, "live": live, "dead": dead,
+            "dying_in_live": sum(int(self.quad_data[i].get("dying", 0) or 0) for i in counted),
             "viability_pct": round(100.0 * live / tot, 2) if tot else "",
             "live_cells_per_mL": round(conc_live, 1), "total_cells_per_mL": round(conc_tot, 1),
             "target_cells_x1e4": target_units, "inject_volume_uL": round(inj, 2),
@@ -16310,7 +16437,7 @@ class App(tk.Tk):
     # animation.  Cell markers are vector items on the canvas, never pixels
     # burned into the image, so they stay small and clean at any zoom.
     # -----------------------------------------------------------------
-    MARKER_COLORS = {"live": "#22C55E", "dead": "#FF3B5C", "count": "#FBBF24"}
+    MARKER_COLORS = {"live": "#22C55E", "dead": "#FF3B5C", "dying": "#38BDF8", "count": "#FBBF24"}
 
     def _init_overlay_state(self):
         self._ov_quads = {}          # q_idx -> dict(mode, rect, markers, ys, shown, qd, done)
@@ -16444,7 +16571,7 @@ class App(tk.Tk):
 
     # ---- markers ------------------------------------------------------------
     def _marker_visible(self, lab):
-        if lab == "live":
+        if lab in ("live", "dying"):
             return bool(self.show_live.get())
         if lab == "dead":
             return bool(self.show_dead.get())
@@ -16483,7 +16610,7 @@ class App(tk.Tk):
 
     def _quad_counts(self, q, upto=None):
         ms = q["markers"][:q["shown"] if upto is None else upto]
-        live = sum(1 for m in ms if m[3] == "live")
+        live = sum(1 for m in ms if m[3] in ("live", "dying"))
         dead = sum(1 for m in ms if m[3] == "dead")
         return len(ms), live, dead
 
@@ -16492,7 +16619,8 @@ class App(tk.Tk):
         if not q.get("done"):
             return f"Q{q_idx}  counting {n}"
         if self.target_type.get() == "Cells" and (live or dead):
-            return f"Q{q_idx}  {n}   L {live} · D {dead}"
+            dy = sum(1 for m in q["markers"][:q["shown"]] if m[3] == "dying")
+            return f"Q{q_idx}  {n}   L {live} (dying {dy}) · D {dead}" if dy else f"Q{q_idx}  {n}   L {live} · D {dead}"
         return f"Q{q_idx}  {n}"
 
     def _draw_quad_frame(self, q_idx, q):
