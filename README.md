@@ -40,7 +40,7 @@ Windows에서 `build.bat` 을 실행하면 `dist/Cellgorithm.exe` 가 만들어�
 
 논문에 사용한 프로그램 버전과 재검증 데이터(원본 사진, 판독 기록, 분석 스크립트)는 Zenodo에 보관되어 있습니다.
 
-The program version used in the paper and the re-validation data (raw images, annotations, and analysis scripts) are archived at Zenodo: https://doi.org/10.5281/zenodo.24809804
+The program version used in the paper and the re-validation data (raw images, annotations, and analysis scripts) are archived at Zenodo: https://doi.org/10.5281/zenodo.24809803
 
 ## Contact
 
